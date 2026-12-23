@@ -5,11 +5,13 @@
 import { useState, useCallback, useEffect } from 'react';
 import { Tile, GamePhase } from '../engine/types';
 import { getCharlestonDirection, getCharlestonRound } from '../engine/charleston';
-import { isJoker } from '../engine/tiles';
+import { isJoker, sortTiles } from '../engine/tiles';
 import { TileComponent } from './TileComponent';
-import { sortTiles } from '../engine/tiles';
 import { HandCardModal } from './HandCardModal';
 import { HelpPanel, CHARLESTON_HELP } from './HelpPanel';
+import { ConfirmDialog } from './ConfirmDialog';
+import { useBackHandler } from '../navigation';
+import type { ConnectionStatus } from '../network/peer-manager';
 import type { TeachMode } from '../game-settings';
 import {
   markCharlestonIntroSeen,
@@ -28,13 +30,15 @@ interface CharlestonDialogProps {
   teachMode?: TeachMode;
   /** When true, show waiting state after you've already passed */
   waitingForOthers?: boolean;
-  /**
-   * Memory aid: what you sent and what came back on the previous pass.
-   * At a real table players hold this in their head - it's the main clue
-   * about what the seats next to you are collecting.
-   */
+  /** Memory aid: what you sent and what came back on the previous pass. */
   lastPassed?: Tile[];
   lastReceived?: Tile[];
+  onOpenSettings?: () => void;
+  onQuitToMenu?: () => void;
+  roomCode?: string;
+  mpStatus?: ConnectionStatus;
+  mpError?: string | null;
+  onReconnectMp?: () => void;
 }
 
 export function CharlestonDialog({
@@ -47,17 +51,29 @@ export function CharlestonDialog({
   waitingForOthers = false,
   lastPassed,
   lastReceived,
+  onOpenSettings,
+  onQuitToMenu,
+  roomCode,
+  mpStatus,
+  mpError,
+  onReconnectMp,
 }: CharlestonDialogProps) {
   const [selectedTiles, setSelectedTiles] = useState<Tile[]>([]);
   const [showHelp, setShowHelp] = useState(false);
   const [showHandCard, setShowHandCard] = useState(false);
   const [showIntro, setShowIntro] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const direction = getCharlestonDirection(phase);
   const round = getCharlestonRound(phase);
   const courtesy = round === 'courtesy';
   const maxPass = 3;
+
+  // Android Back / iOS swipe-back prompts to leave rather than trapping or exiting browser
+  useBackHandler(!showHelp && !showHandCard && !confirmLeave && !!onQuitToMenu, () => {
+    setConfirmLeave(true);
+  });
 
   useEffect(() => {
     if (round === 'first' && shouldShowCharlestonIntro(teachMode)) {
@@ -112,6 +128,8 @@ export function CharlestonDialog({
   const roundLabel = round === 'first' ? 'First' : round === 'second' ? 'Second' : 'Courtesy';
   const help = CHARLESTON_HELP[round ?? 'first'];
   const canSkipRest = round === 'second' || round === 'courtesy';
+  const showConnWarning =
+    !!roomCode && (mpStatus === 'reconnecting' || mpStatus === 'disconnected' || mpStatus === 'error');
 
   return (
     <>
@@ -124,11 +142,76 @@ export function CharlestonDialog({
           tabIndex={-1}
           ref={panel => {
             if (panel && document.activeElement === document.body) {
-              panel.focus();
+              panel.focus({ preventScroll: true });
             }
           }}
         >
+          <div className="charleston-top-bar">
+            {onQuitToMenu ? (
+              <button
+                type="button"
+                className="charleston-top-btn charleston-top-btn--danger"
+                onClick={() => setConfirmLeave(true)}
+              >
+                ← Leave
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="charleston-top-actions">
+              {roomCode && (
+                <span className="charleston-top-btn" aria-label={`Room ${roomCode}`}>
+                  <span
+                    className={`lobby-status-dot lobby-status-dot--${mpStatus ?? 'connected'}`}
+                    aria-hidden="true"
+                  />
+                  {roomCode}
+                </span>
+              )}
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  className="charleston-top-btn"
+                  onClick={onOpenSettings}
+                  aria-label="Settings"
+                >
+                  ⚙
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="charleston-panel">
+            {showConnWarning && (
+              <div
+                className={`mp-status-banner${
+                  mpStatus === 'reconnecting' ? ' mp-status-banner--reconnecting' : ''
+                }`}
+                style={{ margin: '0 0 12px' }}
+                role="status"
+              >
+                <span>
+                  {mpStatus === 'reconnecting' ? (
+                    <>
+                      Reconnecting to room {roomCode}
+                      <BusyDots />
+                    </>
+                  ) : (
+                    mpError || `Disconnected from room ${roomCode}`
+                  )}
+                </span>
+                {(mpStatus === 'disconnected' || mpStatus === 'error') && onReconnectMp && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-compact"
+                    onClick={onReconnectMp}
+                  >
+                    Reconnect
+                  </button>
+                )}
+              </div>
+            )}
+
             <header className="charleston-header">
               <p className="charleston-kicker">{roundLabel} Charleston</p>
               <h2 className="charleston-title" id="charleston-title">
@@ -155,10 +238,23 @@ export function CharlestonDialog({
                 </button>
               </div>
             ) : waitingForOthers ? (
-              <p className="charleston-waiting" role="status">
-                Tiles sent - waiting for the other players
-                <BusyDots />
-              </p>
+              <>
+                <p className="charleston-waiting" role="status">
+                  Tiles sent — waiting for the other players
+                  <BusyDots />
+                </p>
+                <div className="charleston-links">
+                  <button type="button" className="linkish" onClick={() => setShowHandCard(true)}>
+                    Hand card
+                  </button>
+                  <span className="charleston-links-sep" aria-hidden>
+                    ·
+                  </span>
+                  <button type="button" className="linkish" onClick={() => setShowHelp(true)}>
+                    Help
+                  </button>
+                </div>
+              </>
             ) : (
               <>
                 <p className="charleston-hint">
@@ -175,7 +271,6 @@ export function CharlestonDialog({
                   </p>
                 )}
 
-                {/* Memory aid - what you sent, and what came back. */}
                 {(lastPassed?.length || lastReceived?.length) && !waitingForOthers ? (
                   <div className="charleston-recap">
                     {lastPassed && lastPassed.length > 0 && (
@@ -290,6 +385,24 @@ export function CharlestonDialog({
         </HelpPanel>
       )}
       {showHandCard && <HandCardModal onClose={() => setShowHandCard(false)} />}
+      {confirmLeave && onQuitToMenu && (
+        <ConfirmDialog
+          title="Leave this game?"
+          message={
+            roomCode
+              ? 'You will disconnect from this group table and return to the main menu.'
+              : 'Leave this hand and return to the main menu?'
+          }
+          confirmLabel="Leave game"
+          cancelLabel="Stay"
+          danger
+          onConfirm={() => {
+            setConfirmLeave(false);
+            onQuitToMenu();
+          }}
+          onCancel={() => setConfirmLeave(false)}
+        />
+      )}
     </>
   );
 }

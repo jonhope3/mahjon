@@ -2,11 +2,12 @@
 // Tutorial - Interactive learning mode for American Mahjong
 // ============================================================
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TileComponent } from './TileComponent';
 import { Tile, TileKind } from '../engine/types';
 import { tileLabel } from '../engine/tiles';
 import { HandCardModal } from './HandCardModal';
+import { useBackHandler } from '../navigation';
 import '../styles/tutorial.css';
 
 interface TutorialProps {
@@ -56,6 +57,17 @@ interface TutorialStep {
 export function Tutorial({ onBack, onStartPlaying }: TutorialProps) {
   const [currentStep, setCurrentStep] = useState(0);
   const [showHandCard, setShowHandCard] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  // Android Back / iOS swipe-back steps backward through the tutorial, then exits
+  useBackHandler(!showHandCard, () => {
+    if (currentStep > 0) setCurrentStep(c => c - 1);
+    else onBack();
+  });
+
+  useEffect(() => {
+    bodyRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [currentStep]);
 
   const steps: TutorialStep[] = [
     {
@@ -361,14 +373,19 @@ export function Tutorial({ onBack, onStartPlaying }: TutorialProps) {
     <div className="tutorial-screen">
       <div className="tutorial-shell">
         <header className="tutorial-header">
-          <button
-            type="button"
-            className="menu-logo-home tutorial-home"
-            onClick={onBack}
-            aria-label="Back to home"
-          >
-            Mahjon
-          </button>
+          <div className="tutorial-top-row">
+            <button
+              type="button"
+              className="nav-back-btn"
+              onClick={onBack}
+              aria-label="Back to home"
+            >
+              ← Home
+            </button>
+            <p className="tutorial-step-label">
+              Step {currentStep + 1} of {steps.length}
+            </p>
+          </div>
           <div className="tutorial-progress" aria-hidden="true">
             {steps.map((_, i) => (
               <div
@@ -377,13 +394,10 @@ export function Tutorial({ onBack, onStartPlaying }: TutorialProps) {
               />
             ))}
           </div>
-          <p className="tutorial-step-label">
-            Step {currentStep + 1} of {steps.length}
-          </p>
           <h1 className="tutorial-title">{step.title}</h1>
         </header>
 
-        <div className="tutorial-body" key={currentStep}>
+        <div className="tutorial-body" ref={bodyRef} key={currentStep}>
           {step.content}
         </div>
 

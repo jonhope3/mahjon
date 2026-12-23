@@ -14,6 +14,7 @@ import {
   withBotsDifficulty,
 } from '../game-settings';
 import { useFreshReload } from '../hooks/useFreshReload';
+import { useBackHandler } from '../navigation';
 import { InstallNudge } from './InstallNudge';
 import { BusyDots } from './BusyDots';
 
@@ -61,19 +62,27 @@ export function MainMenu({
 
   const aiDifficulty = sharedBotDifficulty(prefs);
 
+  // Android Back / iOS swipe-back from Custom Game returns to Main Menu
+  useBackHandler(showSetup, () => setShowSetup(false));
+
   useEffect(() => {
     if (!showSetup) setPlayers(prefsToSetup(prefs));
   }, [prefs, showSetup]);
 
-  // PWA-friendly pull-to-refresh → clear cache & reload
+  // PWA-friendly pull-to-refresh → clear cache & reload (home screen only, never during form input)
   useEffect(() => {
     const el = menuRef.current;
-    if (!el) return;
+    if (!el || showSetup) return;
     let pulling = false;
 
     const onStart = (e: TouchEvent) => {
       if (busy) return;
-      const scrollTop = el.scrollTop || window.scrollY;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, select, textarea, button, a')) {
+        startY.current = null;
+        return;
+      }
+      const scrollTop = Math.max(el.scrollTop, window.scrollY, document.documentElement.scrollTop);
       if (scrollTop > 2) {
         startY.current = null;
         return;
@@ -84,8 +93,13 @@ export function MainMenu({
 
     const onMove = (e: TouchEvent) => {
       if (!pulling || startY.current == null || busy) return;
-      const delta = Math.max(0, (e.touches[0]?.clientY ?? 0) - startY.current);
-      if (delta > 8) {
+      const delta = (e.touches[0]?.clientY ?? 0) - startY.current;
+      if (delta <= 0) {
+        pulling = false;
+        setPullY(0);
+        return;
+      }
+      if (delta > 12) {
         if (e.cancelable) e.preventDefault();
         setPullY(Math.min(delta * 0.55, 120));
       }
@@ -111,7 +125,7 @@ export function MainMenu({
       el.removeEventListener('touchend', onEnd);
       el.removeEventListener('touchcancel', onEnd);
     };
-  }, [busy, clearCacheAndReload]);
+  }, [busy, showSetup, clearCacheAndReload]);
 
   const updatePlayer = (index: number, updates: Partial<PlayerSetup>) => {
     setPlayers(prev => prev.map((p, i) => (i === index ? { ...p, ...updates } : p)));
@@ -124,34 +138,57 @@ export function MainMenu({
   const pullReady = pullY >= PULL_THRESHOLD;
 
   return (
-    <div className="main-menu" ref={menuRef}>
-      <div
-        className={`menu-pull-refresh${pullReady ? ' is-ready' : ''}${busy ? ' is-refreshing' : ''}`}
-        style={{ height: busy ? 56 : pullY }}
-        aria-hidden={!pullY && !busy}
-      >
-        <span>
-          {busy
-            ? (
-              <>
-                Refreshing
-                <BusyDots />
-              </>
-            )
-            : pullReady
-              ? 'Release to clear cache & reload'
-              : 'Pull to refresh'}
-        </span>
-      </div>
+    <div className={`main-menu${showSetup ? ' main-menu--sub' : ' main-menu--home'}`} ref={menuRef}>
+      {!showSetup && (
+        <div
+          className={`menu-pull-refresh${pullReady ? ' is-ready' : ''}${busy ? ' is-refreshing' : ''}`}
+          style={{ height: busy ? 56 : pullY }}
+          aria-hidden={!pullY && !busy}
+        >
+          <span>
+            {busy
+              ? (
+                <>
+                  Refreshing
+                  <BusyDots />
+                </>
+              )
+              : pullReady
+                ? 'Release to clear cache & reload'
+                : 'Pull to refresh'}
+          </span>
+        </div>
+      )}
 
-      <button
-        type="button"
-        className="menu-settings-btn"
-        onClick={onOpenSettings}
-        aria-label="Settings"
-      >
-        ⚙
-      </button>
+      {showSetup ? (
+        <div className="nav-top-bar">
+          <button
+            type="button"
+            className="nav-back-btn"
+            onClick={() => setShowSetup(false)}
+          >
+            ← Back
+          </button>
+          <span className="nav-top-title">Custom Game</span>
+          <button
+            type="button"
+            className="nav-top-action"
+            onClick={onOpenSettings}
+            aria-label="Settings"
+          >
+            ⚙
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="menu-settings-btn"
+          onClick={onOpenSettings}
+          aria-label="Settings"
+        >
+          ⚙
+        </button>
+      )}
 
       <div className="deco-tiles left" aria-hidden="true">
         🐚
@@ -160,10 +197,12 @@ export function MainMenu({
         🌊
       </div>
 
-      <div className="menu-logo">
-        <h1>Mahjon</h1>
-        <p className="subtitle">American Mahjong • 2026</p>
-      </div>
+      {!showSetup && (
+        <div className="menu-logo">
+          <h1>Mahjon</h1>
+          <p className="subtitle">American Mahjong • 2026</p>
+        </div>
+      )}
 
       {!showSetup ? (
         <div className="menu-card">

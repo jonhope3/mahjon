@@ -55,23 +55,98 @@
 
 .board-title-home {
   appearance: none;
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0 8px 0 0;
+  background: rgba(4, 22, 32, 0.55);
+  border: 1px solid rgba(238, 218, 179, 0.28);
+  border-radius: var(--radius-round);
+  padding: 6px 12px;
+  min-height: 40px;
+  margin: 0 4px 0 0;
   cursor: pointer;
   font-family: var(--font-display);
-  font-size: 1.05rem;
+  font-size: 0.95rem;
   font-weight: 800;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
   color: var(--color-accent);
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.board-title-home:active {
+  transform: scale(0.96);
 }
 
 .board-title-home:focus-visible {
   outline: 3px solid var(--focus-ring, #7fd4ec);
   outline-offset: 3px;
-  border-radius: 6px;
+  border-radius: var(--radius-round);
+}
+
+.mp-top-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: var(--radius-round);
+  background: rgba(4, 22, 32, 0.6);
+  border: 1px solid rgba(255, 183, 77, 0.35);
+  color: var(--color-text-bright);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mp-top-pill--warn {
+  border-color: rgba(255, 183, 77, 0.75);
+  background: rgba(255, 183, 77, 0.16);
+  color: var(--color-accent);
+}
+
+.mp-top-pill--error {
+  border-color: rgba(239, 83, 80, 0.75);
+  background: rgba(239, 83, 80, 0.18);
+  color: #ffcdd2;
+}
+
+.mp-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 12px 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(198, 40, 40, 0.24);
+  border: 1px solid rgba(239, 83, 80, 0.65);
+  color: var(--color-text-bright);
+  font-size: 13px;
+  font-weight: 700;
+  z-index: 20;
+  flex-shrink: 0;
+}
+
+.mp-status-banner--reconnecting {
+  background: rgba(255, 183, 77, 0.18);
+  border-color: rgba(255, 183, 77, 0.6);
+  color: var(--color-accent);
+}
+
+.mp-status-banner-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.mp-status-banner .btn-compact {
+  min-height: 36px;
+  padding: 6px 12px;
 }
 
 .game-info {
@@ -730,11 +805,9 @@
   color: var(--color-text-muted);
 }
 
-@media (orientation: landscape) and (max-height: 520px) and (hover: none),
-       (orientation: landscape) and (max-height: 520px) and (max-width: 1100px) and (pointer: coarse) {
-  .rotate-prompt {
-    display: flex;
-  }
+/* Shown only via usePortraitOnlyPrompt() so Android keyboards never trigger it */
+.rotate-prompt.is-visible {
+  display: flex;
 }
 
 /* ============================================================
@@ -765,14 +838,26 @@
 
 .mobile-top-bar {
   display: flex;
-  justify-content: center;
+  justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 8px;
+  gap: 6px;
+  padding:
+    calc(10px + env(safe-area-inset-top, 0px))
+    calc(12px + env(safe-area-inset-right, 0px))
+    8px
+    calc(12px + env(safe-area-inset-left, 0px));
   z-index: var(--z-overlay);
   flex-shrink: 0;
   position: relative;
+}
+
+.mobile-top-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .status-pill {
@@ -1193,8 +1278,7 @@
     max-height: 72px;
   }
 
-  .game-board.mobile .coach-hand-hint,
-  .game-board.mobile .resume-chip {
+  .game-board.mobile .coach-hand-hint {
     display: none;
   }
 }

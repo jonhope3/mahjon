@@ -16,6 +16,7 @@ import {
   TEACH_LABEL,
 } from '../game-settings';
 import { Modal } from './Modal';
+import { ConfirmDialog } from './ConfirmDialog';
 import { BusyDots } from './BusyDots';
 import { useFreshReload } from '../hooks/useFreshReload';
 
@@ -68,6 +69,8 @@ export function SettingsPanel({
     () => players?.map(p => p.name) ?? [],
   );
   const [confirmFullWipe, setConfirmFullWipe] = useState(false);
+  const [confirmHardRefresh, setConfirmHardRefresh] = useState(false);
+  const [confirmQuit, setConfirmQuit] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const { busy, clearCacheAndReload, hardReset } = useFreshReload();
 
@@ -151,10 +154,7 @@ export function SettingsPanel({
                 <button
                   type="button"
                   className="btn btn-danger"
-                  onClick={() => {
-                    onQuitToMenu();
-                    onClose();
-                  }}
+                  onClick={() => setConfirmQuit(true)}
                 >
                   Quit to menu
                 </button>
@@ -385,10 +385,8 @@ export function SettingsPanel({
                 className="btn btn-secondary"
                 onClick={() => {
                   if (inGame) {
-                    const ok = window.confirm(
-                      'Hard refresh now? Your current game may be lost.',
-                    );
-                    if (!ok) return;
+                    setConfirmHardRefresh(true);
+                    return;
                   }
                   clearCacheAndReload();
                 }}
@@ -443,6 +441,41 @@ export function SettingsPanel({
           )}
         </section>
       </div>
+
+      {confirmQuit && onQuitToMenu && (
+        <ConfirmDialog
+          title="Leave this game?"
+          message={
+            roomCode
+              ? 'You will disconnect from this group table. If the host stays online, you can rejoin later with "Resume my seat."'
+              : 'Your current hand will end and you will return to the main menu.'
+          }
+          confirmLabel="Leave game"
+          cancelLabel="Keep playing"
+          danger
+          onConfirm={() => {
+            setConfirmQuit(false);
+            onClose();
+            onQuitToMenu();
+          }}
+          onCancel={() => setConfirmQuit(false)}
+        />
+      )}
+
+      {confirmHardRefresh && (
+        <ConfirmDialog
+          title="Hard refresh now?"
+          message="This wipes the offline cache and reloads the page. Your current game may be lost."
+          confirmLabel="Hard refresh"
+          cancelLabel="Cancel"
+          danger
+          onConfirm={() => {
+            setConfirmHardRefresh(false);
+            clearCacheAndReload();
+          }}
+          onCancel={() => setConfirmHardRefresh(false)}
+        />
+      )}
     </Modal>
   );
 }

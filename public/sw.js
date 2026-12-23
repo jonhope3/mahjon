@@ -1,5 +1,4 @@
-const CACHE_NAME = 'mahjon-cache-v42';
-
+const CACHE_NAME = 'mahjon-cache-v43';
 
 const PRECACHE_ASSETS = [
   './',
@@ -12,14 +11,13 @@ const PRECACHE_ASSETS = [
   './fonts/fraunces-500-latin.woff2',
   './fonts/fraunces-500-latin-ext.woff2',
   './fonts/nunito-400-latin.woff2',
-  './fonts/nunito-400-latin-ext.woff2'
+  './fonts/nunito-400-latin-ext.woff2',
 ];
 
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(PRECACHE_ASSETS))
-      // Do not skipWaiting here - stay "waiting" so the in-app banner can prompt reload
+    caches.open(CACHE_NAME).then(cache => cache.addAll(PRECACHE_ASSETS)),
+    // Do not skipWaiting here - stay "waiting" so the in-app banner can prompt reload
   );
 });
 
@@ -31,15 +29,18 @@ self.addEventListener('message', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil(
-    caches.keys().then(keys => {
-      return Promise.all(
-        keys.map(key => {
-          if (key !== CACHE_NAME) {
-            return caches.delete(key);
-          }
-        })
-      );
-    }).then(() => self.clients.claim())
+    caches
+      .keys()
+      .then(keys =>
+        Promise.all(
+          keys.map(key => {
+            if (key !== CACHE_NAME) {
+              return caches.delete(key);
+            }
+          }),
+        ),
+      )
+      .then(() => self.clients.claim()),
   );
 });
 
@@ -50,25 +51,57 @@ self.addEventListener('fetch', event => {
 
   // Skip APIs, PeerJS cloud server connections, and development WebSockets
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-  if (url.host.includes('peerjs') || (url.host.includes('localhost:5173') && url.pathname.includes('/ws'))) return;
+  if (url.host.includes('peerjs') || (url.host.includes('localhost:5173') && url.pathname.includes('/ws'))) {
+    return;
+  }
 
+  // HTML navigations (including ?room= invite links): Network-First so online
+  // players always load the matching latest build, with instant offline fallback.
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request)
+        .then(networkResponse => {
+          if (
+            networkResponse &&
+            networkResponse.status === 200 &&
+            networkResponse.type === 'basic'
+          ) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put('./index.html', copy));
+          }
+          return networkResponse;
+        })
+        .catch(() =>
+          caches
+            .match('./index.html')
+            .then(res => res || caches.match('./')),
+        ),
+    );
+    return;
+  }
+
+  // Static assets: Cache-First with background refresh
   event.respondWith(
     caches.match(event.request).then(cachedResponse => {
       if (cachedResponse) {
-        // Fetch new version in the background to update cache (stale-while-revalidate)
         fetch(event.request)
           .then(networkResponse => {
-            if (networkResponse.status === 200) {
+            if (networkResponse && networkResponse.status === 200) {
               caches.open(CACHE_NAME).then(cache => cache.put(event.request, networkResponse));
             }
           })
-          .catch(() => {/* Ignore network errors on background fetch */});
+          .catch(() => {
+            /* offline */
+          });
         return cachedResponse;
       }
 
       return fetch(event.request).then(networkResponse => {
-        if (!networkResponse || networkResponse.status !== 200 || 
-            (networkResponse.type !== 'basic' && networkResponse.type !== 'cors')) {
+        if (
+          !networkResponse ||
+          networkResponse.status !== 200 ||
+          (networkResponse.type !== 'basic' && networkResponse.type !== 'cors')
+        ) {
           return networkResponse;
         }
 
@@ -78,12 +111,7 @@ self.addEventListener('fetch', event => {
         });
 
         return networkResponse;
-      }).catch(() => {
-        // Offline fallback for html navigations
-        if (event.request.mode === 'navigate') {
-          return caches.match('./index.html') || caches.match('./');
-        }
       });
-    })
+    }),
   );
 });

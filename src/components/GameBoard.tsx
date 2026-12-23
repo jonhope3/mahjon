@@ -10,7 +10,13 @@ import { getValidActions } from '../engine/actions';
 import { checkWin } from '../engine/scoring';
 import { HandCardModal } from './HandCardModal';
 import { HelpPanel, PlayHelp } from './HelpPanel';
+import { ConfirmDialog } from './ConfirmDialog';
+import { Modal } from './Modal';
 import { useInputProfile } from '../hooks/useInputProfile';
+import { usePortraitOnlyPrompt } from '../hooks/usePortraitOnlyPrompt';
+import { useBackHandler } from '../navigation';
+import type { ConnectionStatus } from '../network/peer-manager';
+import type { LobbySlot } from '../network/protocol';
 import { ClaimCoach } from './ClaimCoach';
 import { ClaimConfirm, type PendingClaim } from './ClaimConfirm';
 import { HandRack } from './HandRack';
@@ -46,6 +52,12 @@ interface GameBoardProps {
   isHost?: boolean;
   /** Host (or solo) can start the next round */
   canStartNextRound?: boolean;
+  mpStatus?: ConnectionStatus;
+  mpError?: string | null;
+  offlineHumans?: LobbySlot[];
+  onReconnectMp?: () => void;
+  onFillSeatWithAI?: (playerIndex: number) => void;
+  charlestonOpen?: boolean;
 }
 
 export function GameBoard({
@@ -61,11 +73,19 @@ export function GameBoard({
   roomCode,
   isHost = false,
   canStartNextRound = true,
+  mpStatus,
+  mpError,
+  offlineHumans = [],
+  onReconnectMp,
+  onFillSeatWithAI,
+  charlestonOpen = false,
 }: GameBoardProps) {
   const [showHandCard, setShowHandCard] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [showJokerTip, setShowJokerTip] = useState(false);
   const [showRecent, setShowRecent] = useState(false);
+  const [showTableModal, setShowTableModal] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [inviteFlash, setInviteFlash] = useState<string | null>(null);
   /** Claim awaiting explicit confirmation (mis-tap guard). */
   const [pendingClaim, setPendingClaim] = useState<PendingClaim | null>(null);
@@ -74,6 +94,7 @@ export function GameBoard({
     window.matchMedia('(max-width: 699px)').matches,
   );
   const inputProfile = useInputProfile();
+  const needsPortraitRotate = usePortraitOnlyPrompt();
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 699px)');
@@ -352,11 +373,92 @@ export function GameBoard({
 
   const openHelp = () => setShowHelp(true);
 
-  const requestQuitHome = () => {
-    if (window.confirm('Leave this game and go to the menu?')) {
-      onQuitToMenu();
-    }
-  };
+  const requestQuitHome = useCallback(() => {
+    setConfirmLeave(true);
+  }, []);
+
+  // Android Back / iOS swipe-back during gameplay asks to confirm instead of killing the game
+  const boardBackActive =
+    !charlestonOpen &&
+    !showHandCard &&
+    !showHelp &&
+    !pendingClaim &&
+    !showTableModal &&
+    !confirmLeave;
+  useBackHandler(boardBackActive, requestQuitHome);
+
+  const mpPillClass =
+    mpStatus === 'disconnected' || mpStatus === 'error'
+      ? 'mp-top-pill mp-top-pill--error'
+      : mpStatus === 'reconnecting' || mpStatus === 'connecting' || offlineHumans.length > 0
+        ? 'mp-top-pill mp-top-pill--warn'
+        : 'mp-top-pill';
+
+  const mpTopPill = roomCode ? (
+    <button
+      type="button"
+      className={mpPillClass}
+      onClick={() => setShowTableModal(true)}
+      aria-label={`Table ${roomCode}, connection ${mpStatus ?? 'connected'}`}
+    >
+      <span
+        className={`lobby-status-dot lobby-status-dot--${mpStatus ?? 'connected'}`}
+        aria-hidden="true"
+      />
+      <span>{roomCode}</span>
+    </button>
+  ) : null;
+
+  const mpLiveBanner =
+    roomCode &&
+    (mpStatus === 'reconnecting' ||
+      mpStatus === 'disconnected' ||
+      mpStatus === 'error' ||
+      (isHost && offlineHumans.length > 0)) ? (
+      <div
+        className={`mp-status-banner${
+          mpStatus === 'reconnecting' ? ' mp-status-banner--reconnecting' : ''
+        }`}
+        role="status"
+        aria-live="polite"
+      >
+        <span>
+          {mpStatus === 'reconnecting' ? (
+            <>
+              Reconnecting to room {roomCode}
+              <BusyDots />
+            </>
+          ) : mpStatus === 'disconnected' || mpStatus === 'error' ? (
+            mpError || `Disconnected from room ${roomCode}`
+          ) : (
+            `${offlineHumans.map(s => s.playerName).join(', ')} offline — waiting to rejoin…`
+          )}
+        </span>
+        <div className="mp-status-banner-actions">
+          {(mpStatus === 'disconnected' || mpStatus === 'error') && onReconnectMp && (
+            <button
+              type="button"
+              className="btn btn-primary btn-compact"
+              onClick={onReconnectMp}
+            >
+              Reconnect
+            </button>
+          )}
+          {isHost &&
+            onFillSeatWithAI &&
+            offlineHumans.map(slot => (
+              <button
+                key={slot.index}
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={() => onFillSeatWithAI(slot.index)}
+              >
+                Sit AI ({slot.playerName})
+              </button>
+            ))}
+        </div>
+      </div>
+    ) : null;
 
   const overlays = (
     <>
@@ -382,11 +484,107 @@ export function GameBoard({
           <PlayHelp />
         </HelpPanel>
       )}
+      {showTableModal && roomCode && (
+        <Modal
+          title={`Group table · ${roomCode}`}
+          titleId="mp-table-modal-title"
+          onClose={() => setShowTableModal(false)}
+          className="confirm-dialog"
+          footer={
+            <div className="confirm-dialog-actions">
+              {isHost && (
+                <button type="button" className="btn btn-primary" onClick={handleShareInvite}>
+                  {inviteFlash || 'Share invite'}
+                </button>
+              )}
+              {(mpStatus === 'disconnected' || mpStatus === 'error') && onReconnectMp && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    onReconnectMp();
+                    setShowTableModal(false);
+                  }}
+                >
+                  Reconnect
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowTableModal(false)}
+              >
+                Done
+              </button>
+            </div>
+          }
+        >
+          <div className="settings-body" style={{ marginBottom: 16 }}>
+            <p className="settings-resume-line">
+              Status:{' '}
+              <span
+                className={`lobby-status-dot lobby-status-dot--${mpStatus ?? 'connected'}`}
+                aria-hidden="true"
+              />
+              <strong>{mpStatus === 'connected' ? 'Connected' : mpStatus || 'Connected'}</strong>
+            </p>
+            <p className="settings-resume-line">
+              Room code: <strong>{roomCode}</strong>
+            </p>
+            {resumeKey && (
+              <p className="settings-resume-line">
+                Your seat key: <strong>{resumeKey}</strong>
+              </p>
+            )}
+            <p className="settings-hint">
+              If anyone drops offline, they can tap “Resume my seat” or join room {roomCode} with
+              their same name or seat key.
+            </p>
+            {isHost && offlineHumans.length > 0 && onFillSeatWithAI && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                {offlineHumans.map(slot => (
+                  <button
+                    key={slot.index}
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={() => {
+                      onFillSeatWithAI(slot.index);
+                      setShowTableModal(false);
+                    }}
+                  >
+                    Sit AI in for {slot.playerName} now
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+      {confirmLeave && (
+        <ConfirmDialog
+          title={roomCode && isHost ? 'End group game?' : 'Leave this game?'}
+          message={
+            roomCode && isHost
+              ? 'You are hosting this table. Leaving will disconnect everyone and return to the main menu.'
+              : roomCode
+                ? 'You will disconnect from this table. You can rejoin later with "Resume my seat" while the host stays online.'
+                : 'Leave this hand and return to the main menu?'
+          }
+          confirmLabel="Leave game"
+          cancelLabel="Keep playing"
+          danger
+          onConfirm={() => {
+            setConfirmLeave(false);
+            onQuitToMenu();
+          }}
+          onCancel={() => setConfirmLeave(false)}
+        />
+      )}
     </>
   );
 
   const rotatePrompt = (
-    <div className="rotate-prompt">
+    <div className={`rotate-prompt${needsPortraitRotate ? ' is-visible' : ''}`}>
       <div className="rotate-prompt-content">
         <span className="rotate-icon">📱</span>
         <h3>Please Rotate Your Device</h3>
@@ -420,21 +618,25 @@ export function GameBoard({
             onClick={requestQuitHome}
             aria-label="Leave game and go home"
           >
-            Mahjon
+            ← Menu
           </button>
-          <div className="status-pill round">
-            <span className="label">R:</span>
-            <span className="val">{state.roundNumber}</span>
-          </div>
-          <div className="status-pill turn">
-            <span className="label">T:</span>
-            <span className="val">{state.turnNumber}</span>
-          </div>
-          <div className="status-pill wall">
-            <span className="label">Wall:</span>
-            <span className="val">{wallRemaining(state.wall)}</span>
+          <div className="mobile-top-pills">
+            {mpTopPill}
+            <div className="status-pill round">
+              <span className="label">R:</span>
+              <span className="val">{state.roundNumber}</span>
+            </div>
+            <div className="status-pill turn">
+              <span className="label">T:</span>
+              <span className="val">{state.turnNumber}</span>
+            </div>
+            <div className="status-pill wall">
+              <span className="label">Wall:</span>
+              <span className="val">{wallRemaining(state.wall)}</span>
+            </div>
           </div>
         </div>
+        {mpLiveBanner}
 
         <div className="mobile-opponents-row">
           {opponentIndices.map(idx => {
@@ -701,8 +903,9 @@ export function GameBoard({
             onClick={requestQuitHome}
             aria-label="Leave game and go home"
           >
-            Mahjon
+            ← Menu
           </button>
+          {mpTopPill}
           <div className="game-info-item">
             <span className="game-info-label">Round</span>
             <span className="game-info-value">{state.roundNumber}</span>
@@ -749,6 +952,11 @@ export function GameBoard({
       </div>
 
       <div className="center-area">
+        {mpLiveBanner && (
+          <div style={{ gridColumn: '1 / -1', gridRow: 1, alignSelf: 'start', zIndex: 25 }}>
+            {mpLiveBanner}
+          </div>
+        )}
         <div className="opponent-area left">
           <OpponentDisplay
             player={state.players[opponentIndices[2]!]!}

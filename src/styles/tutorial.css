@@ -42,6 +42,18 @@
   z-index: 2;
 }
 
+.tutorial-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  margin-bottom: var(--space-sm);
+}
+
+.tutorial-top-row .tutorial-step-label {
+  margin-bottom: 0;
+}
+
 .tutorial-home {
   display: block;
   font-size: 1.35rem;

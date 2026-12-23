@@ -4,7 +4,15 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { GameState, Tile, ActionType, GamePhase } from './engine/types';
-import { GameConfig, createGame, dealTiles, processAction, startNextRound, skipCharleston, advanceCharlestonWithoutPass } from './engine/game';
+import {
+  GameConfig,
+  createGame,
+  dealTiles,
+  processAction,
+  startNextRound,
+  skipCharleston,
+  advanceCharlestonWithoutPass,
+} from './engine/game';
 import { getCharlestonRound } from './engine/charleston';
 import {
   applyCharlestonPass,
@@ -19,8 +27,8 @@ import { Tutorial } from './components/Tutorial';
 import { SettingsPanel } from './components/SettingsPanel';
 import { UpdateBanner } from './components/UpdateBanner';
 import { BusyDots } from './components/BusyDots';
-import { PeerManager } from './network/peer-manager';
-import { serializeAction } from './network/protocol';
+import { PeerManager, type ConnectionStatus } from './network/peer-manager';
+import { serializeAction, type LobbyState } from './network/protocol';
 import { AppPrefs, loadPrefs, prefsToGamePlayers, savePrefs } from './game-settings';
 import { useAIGameLoop } from './hooks/useAIGameLoop';
 import { useWakeLock } from './hooks/useWakeLock';
@@ -33,6 +41,7 @@ import {
   shouldOpenMultiplayerLobby,
 } from './multiplayer-fresh';
 import { noteMpDeepLinkFromUrl, saveMpLastTable } from './mp-session';
+import { transitionScreen, useBackHandler, useBeforeUnloadGuard } from './navigation';
 import './styles/index.css';
 import './styles/menu.css';
 import './styles/game.css';
@@ -41,29 +50,26 @@ import './styles/hand-rack.css';
 
 type Screen = 'menu' | 'connecting' | 'playing' | 'lobby' | 'tutorial';
 
-function goScreen(setScreen: (s: Screen) => void, next: Screen) {
-  const run = () => setScreen(next);
-  const doc = document as Document & {
-    startViewTransition?: (cb: () => void) => void;
-  };
-  if (doc.startViewTransition) doc.startViewTransition(run);
-  else run();
-}
-
 export default function App() {
   const [screen, setScreen] = useState<Screen>('menu');
+  const screenRef = useRef<Screen>('menu');
+  screenRef.current = screen;
+
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [selectedTile, setSelectedTile] = useState<Tile | null>(null);
   const [humanPlayerIndex, setHumanPlayerIndex] = useState(0);
   const [peerManager, setPeerManager] = useState<PeerManager | null>(null);
+  const [mpStatus, setMpStatus] = useState<ConnectionStatus>('disconnected');
+  const [mpLobby, setMpLobby] = useState<LobbyState | null>(null);
+  const [mpError, setMpError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<AppPrefs>(() => loadPrefs());
-  // Read prefs from callbacks without adding them to every dependency array.
+
   const prefsRef = useRef(prefs);
   useEffect(() => {
     prefsRef.current = prefs;
-    // Keep the haptics module in sync with the Settings toggle.
     setHapticsEnabled(prefs.haptics);
   }, [prefs]);
+
   const [showSettings, setShowSettings] = useState(false);
   const [charlestonWaiting, setCharlestonWaiting] = useState(false);
 
@@ -74,17 +80,17 @@ export default function App() {
   const peerManagerRef = useRef(peerManager);
   peerManagerRef.current = peerManager;
   const charlestonSelectionsRef = useRef(new Map<number, number[]>());
-  /**
-   * What the human passed on the previous Charleston step, plus the hand
-   * they held at the time - used to show "you passed / you received", which
-   * is information a player would naturally hold in their head at a table.
-   */
   const charlestonMemoryRef = useRef<{
     phase: GamePhase;
     passed: Tile[];
     handBefore: number[];
   } | null>(null);
   const disconnectGraceRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+
+  const navigateScreen = useCallback((next: Screen, options?: { animate?: boolean }) => {
+    if (screenRef.current === next) return;
+    transitionScreen(() => setScreen(next), options);
+  }, []);
 
   // Family tables: give people time to unlock a phone / switch Wi‑Fi before AI takes over
   const DISCONNECT_GRACE_MS = 60000;
@@ -123,33 +129,112 @@ export default function App() {
     [clearDisconnectGrace],
   );
 
-  const finishHostCharleston = useCallback((state: GameState, selections: Map<number, number[]>) => {
-    const pm = peerManagerRef.current;
-    if (!pm?.isHost) return;
-    const resolved = resolveCharlestonSelections(state, selections);
-    if (!resolved) return;
-    selections.clear();
-    const next = applyCharlestonPass(state, resolved);
-    setGameState(next);
-    pm.syncGameState(next);
-  }, []);
+  /**
+   * Returns true if Charleston resolved and advanced phase, false if still waiting on humans.
+   */
+  const finishHostCharleston = useCallback(
+    (state: GameState, selections: Map<number, number[]>): boolean => {
+      const pm = peerManagerRef.current;
+      if (!pm?.isHost) return false;
+      if (!state.phase.startsWith('charleston')) return false;
+      const resolved = resolveCharlestonSelections(state, selections);
+      if (!resolved) return false;
+      selections.clear();
+      const next = applyCharlestonPass(state, resolved);
+      setGameState(next);
+      setCharlestonWaiting(false);
+      pm.syncGameState(next);
+      return true;
+    },
+    [],
+  );
 
-  const enterPlaying = useCallback((state: GameState, seat: number) => {
-    setGameState(state);
-    setHumanPlayerIndex(seat);
-    setSelectedTile(null);
-    goScreen(setScreen, 'playing');
-  }, []);
+  const seatToAIAndContinue = useCallback(
+    (playerIndex: number, reason: string) => {
+      clearDisconnectGrace(playerIndex);
+      setGameState(current => {
+        if (!current) return null;
+        const seat = current.players[playerIndex];
+        if (!seat || seat.type === 'ai') return current;
+        const updated: GameState = {
+          ...current,
+          players: current.players.map((p, i) =>
+            i === playerIndex
+              ? { ...p, type: 'ai' as const, difficulty: p.difficulty ?? 'medium' }
+              : p,
+          ),
+          log: [
+            ...current.log,
+            {
+              timestamp: Date.now(),
+              playerId: 'system',
+              action: 'pass' as const,
+              message: reason,
+            },
+          ],
+        };
+        // If everyone else already passed in Charleston, don't leave the table stuck waiting!
+        if (updated.phase.startsWith('charleston')) {
+          const resolved = resolveCharlestonSelections(updated, charlestonSelectionsRef.current);
+          if (resolved) {
+            charlestonSelectionsRef.current.clear();
+            const advanced = applyCharlestonPass(updated, resolved);
+            setCharlestonWaiting(false);
+            peerManagerRef.current?.syncGameState(advanced);
+            return advanced;
+          }
+        }
+        peerManagerRef.current?.syncGameState(updated);
+        return updated;
+      });
+    },
+    [clearDisconnectGrace],
+  );
+
+  const enterPlaying = useCallback(
+    (state: GameState, seat: number, options?: { freshRound?: boolean }) => {
+      if (options?.freshRound) {
+        charlestonSelectionsRef.current.clear();
+        charlestonMemoryRef.current = null;
+        setCharlestonWaiting(false);
+      }
+      setGameState(state);
+      setHumanPlayerIndex(seat);
+      setSelectedTile(null);
+      navigateScreen('playing');
+    },
+    [navigateScreen],
+  );
 
   const handlePlayMultiplayer = useCallback(() => {
+    peerManagerRef.current?.disconnect();
+    setMpStatus('disconnected');
+    setMpLobby(null);
+    setMpError(null);
+
     const pm = new PeerManager({
-      onStatusChange: () => {},
-      onLobbyUpdate: () => {},
-      onGameStart: (state, playerIndex) => enterPlaying(state, playerIndex),
-      onGameStateSync: setGameState,
+      onStatusChange: status => {
+        setMpStatus(status);
+        if (status === 'connected') setMpError(null);
+      },
+      onLobbyUpdate: lobby => {
+        setMpLobby({
+          ...lobby,
+          slots: lobby.slots.map(s => ({ ...s })),
+        });
+      },
+      onGameStart: (state, playerIndex) => {
+        enterPlaying(state, playerIndex, {
+          freshRound: state.phase === 'charleston_first_right',
+        });
+      },
+      onGameStateSync: next => {
+        setGameState(next);
+      },
       onPlayerRenamed: (playerIndex, playerName) => {
         setGameState(current => {
           if (!current) return current;
+          if (current.players[playerIndex]?.name === playerName) return current;
           const next = {
             ...current,
             players: current.players.map((p, i) =>
@@ -164,30 +249,11 @@ export default function App() {
         clearDisconnectGrace(playerIndex);
         const timer = setTimeout(() => {
           disconnectGraceRef.current.delete(playerIndex);
-          setGameState(current => {
-            if (!current) return null;
-            const seat = current.players[playerIndex];
-            if (!seat || seat.type === 'ai') return current;
-            const next = {
-              ...current,
-              players: current.players.map((p, i) =>
-                i === playerIndex
-                  ? { ...p, type: 'ai' as const, difficulty: p.difficulty ?? 'medium' }
-                  : p,
-              ),
-              log: [
-                ...current.log,
-                {
-                  timestamp: Date.now(),
-                  playerId: 'system',
-                  action: 'pass' as const,
-                  message: `${seat.name} disconnected - AI is playing their seat until they rejoin.`,
-                },
-              ],
-            };
-            peerManagerRef.current?.syncGameState(next);
-            return next;
-          });
+          const seatName = gameStateRef.current?.players[playerIndex]?.name ?? 'Player';
+          seatToAIAndContinue(
+            playerIndex,
+            `${seatName} disconnected - AI is playing their seat until they rejoin.`,
+          );
         }, DISCONNECT_GRACE_MS);
         disconnectGraceRef.current.set(playerIndex, timer);
         setGameState(current => {
@@ -281,16 +347,20 @@ export default function App() {
             ? skipCharleston(current)
             : advanceCharlestonWithoutPass(current);
         charlestonSelectionsRef.current.clear();
+        charlestonMemoryRef.current = null;
         setGameState(next);
         setCharlestonWaiting(false);
         peerManagerRef.current.syncGameState(next);
       },
       onChat: () => {},
-      onError: () => {},
+      onError: err => {
+        setMpError(err);
+      },
     });
+
     setPeerManager(pm);
-    goScreen(setScreen, 'lobby');
-  }, [enterPlaying, finishHostCharleston, clearDisconnectGrace]);
+    navigateScreen('lobby');
+  }, [enterPlaying, finishHostCharleston, clearDisconnectGrace, seatToAIAndContinue, navigateScreen]);
 
   // After a multiplayer-bound cache reload (?mp=1), or a ?room= invite link, open the lobby
   useEffect(() => {
@@ -306,112 +376,130 @@ export default function App() {
   }, [screen, handlePlayMultiplayer]);
 
   const openMultiplayer = useCallback(async () => {
-    goScreen(setScreen, 'connecting');
+    navigateScreen('connecting');
     const result = await ensureFreshForMultiplayer();
     if (result === 'reloading') return;
+    // Only continue if user didn't cancel out of 'connecting'
+    if (screenRef.current !== 'connecting') return;
     handlePlayMultiplayer();
-  }, [handlePlayMultiplayer]);
+  }, [handlePlayMultiplayer, navigateScreen]);
 
-  const handleStartGame = useCallback((config: GameConfig) => {
-    // House-rule scoring lives on GameState so the host's choice syncs to
-    // every client in a multiplayer table.
-    const dealt = dealTiles(
-      createGame({ scoringRules: prefsRef.current.houseRules, ...config }),
-    );
-    const pm = peerManagerRef.current;
-    if (pm?.roomCode && pm.resumeKey) {
-      const seatName =
-        config.players[pm.playerIndex]?.name ||
-        config.players[0]?.name ||
-        'Player';
-      saveMpLastTable({
-        roomCode: pm.roomCode,
-        seatKey: pm.resumeKey,
-        playerName: seatName,
-      });
-    }
-    if (pm?.isHost) {
-      enterPlaying(dealt, 0);
-      pm.startGame(dealt);
-      return;
-    }
-    enterPlaying(dealt, 0);
-  }, [enterPlaying]);
-
-  const handleAction = useCallback((actionType: ActionType, tiles?: Tile[]) => {
-    const state = gameStateRef.current;
-    if (!state) return;
-
-    if (state.phase === 'round_end' && actionType === 'draw') {
-      if (!peerManager || peerManager.isHost) {
-        const next = startNextRound(state);
-        enterPlaying(next, humanPlayerIndexRef.current);
-        if (peerManager?.isHost) peerManager.startGame(next);
+  const handleStartGame = useCallback(
+    (config: GameConfig) => {
+      const dealt = dealTiles(
+        createGame({ scoringRules: prefsRef.current.houseRules, ...config }),
+      );
+      const pm = peerManagerRef.current;
+      if (pm?.roomCode && pm.resumeKey) {
+        const seatName =
+          config.players[pm.playerIndex]?.name ||
+          config.players[0]?.name ||
+          'Player';
+        saveMpLastTable({
+          roomCode: pm.roomCode,
+          seatKey: pm.resumeKey,
+          playerName: seatName,
+        });
       }
-      return;
-    }
-
-    const player = state.players[humanPlayerIndexRef.current]!;
-    const action = {
-      type: actionType,
-      playerId: player.id,
-      tiles,
-      targetTile: state.lastDiscard || undefined,
-    };
-
-    if (peerManager && !peerManager.isHost) {
-      peerManager.sendAction({
-        type: 'game_action',
-        payload: { action: serializeAction(action) },
-      });
-      return;
-    }
-
-    const newState = processAction(state, action);
-    setGameState(newState);
-    if (peerManager?.isHost) peerManager.syncGameState(newState);
-  }, [peerManager, enterPlaying]);
-
-  const handleCharlestonConfirm = useCallback((tiles: Tile[]) => {
-    const state = gameStateRef.current;
-    if (!state) return;
-    const humanIdx = humanPlayerIndexRef.current;
-
-    // Remember what we just passed. Tracking what you sent and what came
-    // back is real strategic information at the table - it's the main clue
-    // about what the seats either side of you are collecting.
-    charlestonMemoryRef.current = {
-      phase: state.phase,
-      passed: tiles,
-      handBefore: state.players[humanIdx]!.hand.map(t => t.id),
-    };
-
-    if (peerManager) {
-      if (peerManager.isHost) {
-        charlestonSelectionsRef.current.set(humanIdx, tiles.map(t => t.id));
-        finishHostCharleston(state, charlestonSelectionsRef.current);
-        setCharlestonWaiting(true);
-      } else {
-        peerManager.sendCharlestonTiles(humanIdx, tiles.map(t => t.id));
-        setCharlestonWaiting(true);
+      if (pm?.isHost) {
+        enterPlaying(dealt, 0, { freshRound: true });
+        pm.startGame(dealt);
+        return;
       }
-      return;
-    }
+      enterPlaying(dealt, 0, { freshRound: true });
+    },
+    [enterPlaying],
+  );
 
-    setGameState(runSoloCharleston(state, humanIdx, tiles));
-  }, [peerManager, finishHostCharleston]);
+  const handleAction = useCallback(
+    (actionType: ActionType, tiles?: Tile[]) => {
+      const state = gameStateRef.current;
+      if (!state) return;
+
+      if (state.phase === 'round_end' && actionType === 'draw') {
+        if (!peerManager || peerManager.isHost) {
+          const next = startNextRound(state);
+          enterPlaying(next, humanPlayerIndexRef.current, { freshRound: true });
+          if (peerManager?.isHost) peerManager.startGame(next);
+        }
+        return;
+      }
+
+      const player = state.players[humanPlayerIndexRef.current]!;
+      const action = {
+        type: actionType,
+        playerId: player.id,
+        tiles,
+        targetTile: state.lastDiscard || undefined,
+      };
+
+      if (peerManager && !peerManager.isHost) {
+        const sent = peerManager.sendAction({
+          type: 'game_action',
+          payload: { action: serializeAction(action) },
+        });
+        if (!sent) {
+          setMpError('Connection interrupted — reconnecting to the host…');
+        }
+        return;
+      }
+
+      const newState = processAction(state, action);
+      setGameState(newState);
+      if (peerManager?.isHost) peerManager.syncGameState(newState);
+    },
+    [peerManager, enterPlaying],
+  );
+
+  const handleCharlestonConfirm = useCallback(
+    (tiles: Tile[]) => {
+      const state = gameStateRef.current;
+      if (!state) return;
+      const humanIdx = humanPlayerIndexRef.current;
+
+      charlestonMemoryRef.current = {
+        phase: state.phase,
+        passed: tiles,
+        handBefore: state.players[humanIdx]!.hand.map(t => t.id),
+      };
+
+      if (peerManager) {
+        if (peerManager.isHost) {
+          charlestonSelectionsRef.current.set(humanIdx, tiles.map(t => t.id));
+          const resolved = finishHostCharleston(state, charlestonSelectionsRef.current);
+          if (!resolved) setCharlestonWaiting(true);
+        } else {
+          const sent = peerManager.sendCharlestonTiles(
+            humanIdx,
+            tiles.map(t => t.id),
+          );
+          if (sent) {
+            setCharlestonWaiting(true);
+          } else {
+            setMpError('Connection interrupted — reconnecting before passing tiles…');
+          }
+        }
+        return;
+      }
+
+      setGameState(runSoloCharleston(state, humanIdx, tiles));
+    },
+    [peerManager, finishHostCharleston],
+  );
 
   const handleSkipPass = useCallback(() => {
     const state = gameStateRef.current;
     if (!state) return;
     if (getCharlestonRound(state.phase) === 'first') return;
     if (peerManager && !peerManager.isHost) {
-      setCharlestonWaiting(true);
-      peerManager.sendCharlestonControl('skip_pass');
+      const sent = peerManager.sendCharlestonControl('skip_pass');
+      if (sent) setCharlestonWaiting(true);
+      else setMpError('Connection interrupted — reconnecting to the host…');
       return;
     }
     const next = advanceCharlestonWithoutPass(state);
     charlestonSelectionsRef.current.clear();
+    charlestonMemoryRef.current = null;
     setGameState(next);
     setCharlestonWaiting(false);
     if (peerManager?.isHost) peerManager.syncGameState(next);
@@ -423,12 +511,14 @@ export default function App() {
     const round = getCharlestonRound(state.phase);
     if (round !== 'second' && round !== 'courtesy') return;
     if (peerManager && !peerManager.isHost) {
-      setCharlestonWaiting(true);
-      peerManager.sendCharlestonControl('skip_rest');
+      const sent = peerManager.sendCharlestonControl('skip_rest');
+      if (sent) setCharlestonWaiting(true);
+      else setMpError('Connection interrupted — reconnecting to the host…');
       return;
     }
     const next = skipCharleston(state);
     charlestonSelectionsRef.current.clear();
+    charlestonMemoryRef.current = null;
     setGameState(next);
     setCharlestonWaiting(false);
     if (peerManager?.isHost) peerManager.syncGameState(next);
@@ -447,12 +537,34 @@ export default function App() {
     clearTimers();
     clearDisconnectGrace();
     clearMultiplayerLobbyIntent();
+    charlestonSelectionsRef.current.clear();
+    charlestonMemoryRef.current = null;
+    setCharlestonWaiting(false);
     peerManagerRef.current?.disconnect();
     setPeerManager(null);
+    setMpStatus('disconnected');
+    setMpLobby(null);
+    setMpError(null);
     setGameState(null);
     setSelectedTile(null);
-    goScreen(setScreen, 'menu');
-  }, [clearTimers, clearDisconnectGrace]);
+    navigateScreen('menu');
+  }, [clearTimers, clearDisconnectGrace, navigateScreen]);
+
+  const handleReconnectMp = useCallback(() => {
+    setMpError(null);
+    void peerManagerRef.current?.reconnect();
+  }, []);
+
+  const handleFillOfflineSeatInGame = useCallback(
+    (playerIndex: number) => {
+      const pm = peerManagerRef.current;
+      if (!pm?.isHost) return;
+      pm.fillSeatWithAI(playerIndex);
+      const seatName = gameStateRef.current?.players[playerIndex]?.name ?? 'Player';
+      seatToAIAndContinue(playerIndex, `Host sat AI in for ${seatName}.`);
+    },
+    [seatToAIAndContinue],
+  );
 
   const handleNewGameFromSettings = useCallback(() => {
     if (peerManagerRef.current && !peerManagerRef.current.isHost) return;
@@ -485,6 +597,12 @@ export default function App() {
     });
   }, []);
 
+  // Android Back / iOS swipe-back from the transient connecting screen returns to Menu
+  useBackHandler(screen === 'connecting', () => {
+    clearMultiplayerLobbyIntent();
+    navigateScreen('menu', { animate: false });
+  });
+
   const showCharleston =
     !!gameState &&
     gameState.phase.startsWith('charleston') &&
@@ -492,12 +610,13 @@ export default function App() {
 
   const inGame = screen === 'playing' && !!gameState;
 
-  // Derive "what came back" by diffing the current hand against the hand we
-  // held when we passed. Only meaningful once the phase has actually moved on.
+  // Guard accidental tab close/refresh during live games or active multiplayer rooms
+  useBeforeUnloadGuard(inGame || (screen === 'lobby' && !!mpLobby));
+
   const charlestonRecap = (() => {
     const memory = charlestonMemoryRef.current;
     if (!gameState || !memory) return null;
-    if (memory.phase === gameState.phase) return null; // pass not resolved yet
+    if (memory.phase === gameState.phase) return null;
     const before = new Set(memory.handBefore);
     const received = gameState.players[humanPlayerIndex]!.hand.filter(
       t => !before.has(t.id),
@@ -506,11 +625,18 @@ export default function App() {
     return { passed: memory.passed, received };
   })();
 
-  // Keep the screen awake at the table. Without this the phone/iPad dims
-  // while you watch AI turns or wait on other players - and tapping to wake
-  // is a constant annoyance in the couch/airplane use case this app targets.
-  // Also held in the lobby, where players can be waiting for a while.
   useWakeLock(inGame || screen === 'lobby');
+
+  const offlineHumans =
+    peerManager?.isHost && mpLobby && gameState
+      ? mpLobby.slots.filter(
+          s =>
+            s.index !== 0 &&
+            s.type === 'human' &&
+            !s.connected &&
+            gameState.players[s.index]?.type === 'human',
+        )
+      : [];
 
   return (
     <>
@@ -519,7 +645,7 @@ export default function App() {
         <MainMenu
           onStartGame={handleStartGame}
           onPlayMultiplayer={openMultiplayer}
-          onStartTutorial={() => goScreen(setScreen, 'tutorial')}
+          onStartTutorial={() => navigateScreen('tutorial')}
           onOpenSettings={() => setShowSettings(true)}
           prefs={prefs}
           onPrefsChange={handlePrefsChange}
@@ -533,7 +659,7 @@ export default function App() {
               className="menu-logo-home"
               onClick={() => {
                 clearMultiplayerLobbyIntent();
-                goScreen(setScreen, 'menu');
+                navigateScreen('menu');
               }}
               aria-label="Back to home"
             >
@@ -543,13 +669,31 @@ export default function App() {
               Connecting
               <BusyDots />
             </p>
-            <p className="connecting-hint">Getting the latest version so everyone plays the same build</p>
+            <p className="connecting-hint">
+              Getting the latest version so everyone plays the same build
+            </p>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ marginTop: 20, width: '100%' }}
+              onClick={() => {
+                clearMultiplayerLobbyIntent();
+                navigateScreen('menu');
+              }}
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}
       {screen === 'lobby' && peerManager && (
         <LobbyScreen
           peerManager={peerManager}
+          status={mpStatus}
+          lobby={mpLobby}
+          networkError={mpError}
+          onClearNetworkError={() => setMpError(null)}
+          onReconnect={handleReconnectMp}
           onStartGame={handleStartGame}
           defaultName={prefs.humanName}
           onOpenSettings={() => setShowSettings(true)}
@@ -557,16 +701,21 @@ export default function App() {
             clearMultiplayerLobbyIntent();
             peerManager.disconnect();
             setPeerManager(null);
-            goScreen(setScreen, 'menu');
+            setMpStatus('disconnected');
+            setMpLobby(null);
+            setMpError(null);
+            navigateScreen('menu');
           }}
           onNamePersist={name => {
-            handlePrefsChange({ ...prefsRef.current, humanName: name });
+            if (prefsRef.current.humanName !== name) {
+              handlePrefsChange({ ...prefsRef.current, humanName: name });
+            }
           }}
         />
       )}
       {screen === 'tutorial' && (
         <Tutorial
-          onBack={() => goScreen(setScreen, 'menu')}
+          onBack={() => navigateScreen('menu')}
           onStartPlaying={() => {
             handleStartGame({ players: prefsToGamePlayers(prefs) });
           }}
@@ -587,6 +736,12 @@ export default function App() {
             resumeKey={peerManager?.resumeKey || undefined}
             isHost={!!peerManager?.isHost}
             canStartNextRound={!peerManager || peerManager.isHost}
+            mpStatus={peerManager ? mpStatus : undefined}
+            mpError={peerManager ? mpError : null}
+            offlineHumans={offlineHumans}
+            onReconnectMp={peerManager ? handleReconnectMp : undefined}
+            onFillSeatWithAI={peerManager?.isHost ? handleFillOfflineSeatInGame : undefined}
+            charlestonOpen={showCharleston}
           />
           {showCharleston && (
             <CharlestonDialog
@@ -597,6 +752,12 @@ export default function App() {
               waitingForOthers={charlestonWaiting}
               lastPassed={charlestonRecap?.passed}
               lastReceived={charlestonRecap?.received}
+              onOpenSettings={() => setShowSettings(true)}
+              onQuitToMenu={handleQuitToMenu}
+              roomCode={peerManager?.roomCode || undefined}
+              mpStatus={peerManager ? mpStatus : undefined}
+              mpError={peerManager ? mpError : null}
+              onReconnectMp={peerManager ? handleReconnectMp : undefined}
               onSkip={
                 getCharlestonRound(gameState.phase) !== 'first'
                   ? handleSkipPass

@@ -4,6 +4,7 @@
 
 import { APP_VERSION } from './app-version';
 import { clearCacheAndReload } from './game-settings';
+import { peekMpDeepLink } from './mp-session';
 
 const READY_KEY = 'mahjon-mp-ready';
 const OPEN_KEY = 'mahjon-mp-open';
@@ -100,6 +101,11 @@ export async function ensureFreshForMultiplayer(): Promise<'ready' | 'reloading'
     return 'ready';
   }
 
-  await clearCacheAndReload({ mp: '1' });
+  // Preserve any pending invite deep link across sessionStorage wipe
+  const deep = peekMpDeepLink();
+  const params: Record<string, string> = { mp: '1' };
+  if (deep.room) params.room = deep.room;
+  if (deep.seat) params.seat = deep.seat;
+  await clearCacheAndReload(params);
   return 'reloading';
 }

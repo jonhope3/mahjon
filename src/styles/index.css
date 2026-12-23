@@ -135,16 +135,19 @@ select,
   -webkit-touch-callout: default;
 }
 
-/* Home/menu: document scrolls; allow browser pull-to-refresh */
+/* Home/menu & lobby: document scrolls cleanly across iOS Safari & Android Chrome */
 html.app-screen-menu,
-html.app-screen-menu body {
+html.app-screen-menu body,
+html.app-screen-lobby,
+html.app-screen-lobby body {
   height: auto;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior-y: auto;
 }
 
-html.app-screen-menu #root {
+html.app-screen-menu #root,
+html.app-screen-lobby #root {
   height: auto;
   min-height: 100vh;
   min-height: 100dvh;
@@ -152,10 +155,16 @@ html.app-screen-menu #root {
 }
 
 html.app-screen-playing body,
-html.app-screen-lobby body,
 html.app-screen-tutorial body,
 html.app-screen-connecting body {
   overscroll-behavior-y: none;
+  overscroll-behavior: none;
+}
+
+/* Lock background scroll while a modal / dialog sheet is open */
+html.has-open-modal,
+html.has-open-modal body {
+  overflow: hidden !important;
   overscroll-behavior: none;
 }
 
